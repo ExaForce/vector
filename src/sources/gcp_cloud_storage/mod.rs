@@ -232,15 +232,28 @@ pub(crate) async fn gcs_object_decoder(
     body: Body,
 ) -> Box<dyn tokio::io::AsyncRead + Send + Unpin> {
     let mut body_stream = body;
-    let first = match body_stream.next().await {
-        Some(first) => first,
-        _ => {
-            return Box::new(tokio::io::empty());
+    let mut head_chunks = Vec::new();
+    let mut head = Vec::with_capacity(MAGIC_HEAD_LEN);
+    while head.len() < MAGIC_HEAD_LEN {
+        match body_stream.next().await {
+            Some(Ok(chunk)) => {
+                let wanted = (MAGIC_HEAD_LEN - head.len()).min(chunk.len());
+                head.extend_from_slice(&chunk[..wanted]);
+                head_chunks.push(Ok(chunk));
+            }
+            Some(Err(error)) => {
+                head_chunks.push(Err(error));
+                break;
+            }
+            None => break,
         }
-    };
+    }
+    if head_chunks.is_empty() {
+        return Box::new(tokio::io::empty());
+    }
 
     let r = tokio::io::BufReader::new(StreamReader::new(
-        stream::iter(Some(first))
+        stream::iter(head_chunks)
             .chain(Box::pin(async_stream::stream! {
                 while let Some(next) = body_stream.next().await {
                     yield next;
@@ -249,14 +262,7 @@ pub(crate) async fn gcs_object_decoder(
             .map_err(std::io::Error::other),
     ));
 
-    let compression = match compression {
-        Compression::Auto => {
-            determine_compression(content_encoding, content_type, key).unwrap_or(Compression::None)
-        }
-        other => other,
-    };
-
-    match compression {
+    match resolve_compression(compression, key, content_encoding, content_type, &head) {
         Compression::Auto => unreachable!(),
         Compression::None => Box::new(r),
         Compression::Gzip => Box::new({
@@ -269,6 +275,44 @@ pub(crate) async fn gcs_object_decoder(
             decoder.multiple_members(true);
             decoder
         }),
+    }
+}
+
+const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
+const MAGIC_HEAD_LEN: usize = GZIP_MAGIC.len();
+
+/// In `Auto` mode the metadata can claim gzip for a body that is not gzip: GCS
+/// decompresses an object stored with `Content-Encoding: gzip` for a client that does not
+/// accept gzip, and the `.gz` key suffix stays. The leading bytes of the body decide then.
+/// GCS transcodes only gzip, so other compressions are not checked.
+fn resolve_compression(
+    configured: Compression,
+    key: &str,
+    content_encoding: Option<&str>,
+    content_type: Option<&str>,
+    head: &[u8],
+) -> Compression {
+    if configured != Compression::Auto {
+        return configured;
+    }
+    let detected =
+        determine_compression(content_encoding, content_type, key).unwrap_or(Compression::None);
+    if detected != Compression::Gzip
+        || head
+            .iter()
+            .zip(GZIP_MAGIC)
+            .all(|(byte, expected)| byte == expected)
+    {
+        detected
+    } else {
+        warn!(
+            message = "GCS object body does not match the compression from its metadata; reading it uncompressed.",
+            key,
+            ?detected,
+            content_encoding,
+            content_type,
+        );
+        Compression::None
     }
 }
 
