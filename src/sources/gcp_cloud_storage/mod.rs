@@ -29,6 +29,9 @@ use crate::{
 
 pub mod pubsub;
 
+#[cfg(test)]
+mod transcoding_tests;
+
 /// Compression scheme for objects retrieved from GCS.
 #[configurable_component]
 #[configurable(metadata(docs::advanced))]
