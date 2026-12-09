@@ -495,7 +495,10 @@ impl IngestorProcess {
             self.state.storage_endpoint, bucket, encoded_object
         );
 
+        // Without it GCS decompresses objects stored with Content-Encoding: gzip and drops
+        // the header, which hides their real encoding from gcs_object_decoder.
         let mut request = http::Request::get(&url)
+            .header("Accept-Encoding", "gzip")
             .body(hyper::Body::empty())
             .expect("building GCS download request should not fail");
         self.state.auth.apply(&mut request);
