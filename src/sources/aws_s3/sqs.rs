@@ -41,7 +41,7 @@ use vector_lib::{
     internal_event::{
         ByteSize, BytesReceived, CountByteSize, InternalEventHandle as _, Protocol, Registered,
     },
-    lookup::{PathPrefix, metadata_path, path},
+    lookup::{OwnedValuePath, PathPrefix, metadata_path, path},
     source_sender::SendError,
 };
 
@@ -336,6 +336,7 @@ pub struct State {
     delete_message: bool,
     delete_failed_message: bool,
     decoder: Decoder,
+    first_frame_field: Option<OwnedValuePath>,
 
     deferred: Option<DeferredConfig>,
 }
@@ -353,6 +354,7 @@ impl Ingestor {
         compression: super::Compression,
         multiline: Option<line_agg::Config>,
         decoder: Decoder,
+        first_frame_field: Option<OwnedValuePath>,
     ) -> Result<Ingestor, IngestorNewError> {
         if config.max_number_of_messages < 1 || config.max_number_of_messages > 10 {
             return Err(IngestorNewError::InvalidNumberOfMessages {
@@ -381,6 +383,7 @@ impl Ingestor {
             delete_message: config.delete_message,
             delete_failed_message: config.delete_failed_message,
             decoder,
+            first_frame_field,
 
             deferred: config.deferred,
         });
@@ -905,7 +908,15 @@ impl ObjectReader {
             None => lines,
         };
 
+        let mut first_frame: Option<Bytes> = None;
         let mut stream = lines.flat_map(|line| {
+            if self.state.first_frame_field.is_some() && first_frame.is_none() {
+                if !line.iter().all(u8::is_ascii_whitespace) {
+                    first_frame = Some(line);
+                }
+                return futures::stream::iter(Vec::new());
+            }
+
             let events = match self.state.decoder.deserializer_parse(line) {
                 Ok((events, _events_size)) => events,
                 Err(_error) => {
@@ -927,6 +938,17 @@ impl ObjectReader {
                             &metadata,
                             timestamp,
                         );
+                        if let (Some(field), Some(frame)) =
+                            (&self.state.first_frame_field, &first_frame)
+                        {
+                            log_namespace.insert_source_metadata(
+                                AwsS3Config::NAME,
+                                log_event,
+                                Some(LegacyKey::Overwrite(field)),
+                                path!("first_frame"),
+                                frame.clone(),
+                            );
+                        }
                     }
                     events_received.emit(CountByteSize(1, event.estimated_json_encoded_size_of()));
                     event

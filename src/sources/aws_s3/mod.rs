@@ -12,7 +12,7 @@ use vector_lib::{
     },
     config::{LegacyKey, LogNamespace},
     configurable::configurable_component,
-    lookup::owned_value_path,
+    lookup::{lookup_v2::OptionalValuePath, owned_value_path},
 };
 use vrl::value::{Kind, kind::Collection};
 
@@ -110,6 +110,15 @@ pub struct AwsS3Config {
     /// If not specified, multiline aggregation is disabled.
     #[configurable(derived)]
     multiline: Option<MultilineConfig>,
+
+    /// The field that receives the first non-blank frame of each object.
+    ///
+    /// When set, the source does not emit that frame as an event. It adds the frame to every
+    /// later event of the same object under this field, for example the header row of a CSV
+    /// object.
+    #[configurable(metadata(docs::examples = "header"))]
+    #[serde(default)]
+    first_frame_field: OptionalValuePath,
 
     #[configurable(derived)]
     #[serde(default, deserialize_with = "bool_or_struct")]
@@ -282,6 +291,7 @@ impl AwsS3Config {
                     self.compression,
                     multiline,
                     decoder,
+                    self.first_frame_field.path.clone(),
                 )
                 .await?;
 
@@ -724,6 +734,38 @@ mod integration_tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn s3_process_message_first_frame_field() {
+        test_first_frame_field(false).await;
+    }
+
+    #[tokio::test]
+    async fn s3_process_message_first_frame_field_with_log_namespace() {
+        test_first_frame_field(true).await;
+    }
+
+    async fn test_first_frame_field(log_namespace: bool) {
+        trace_init();
+
+        let mut custom_options: HashMap<String, Box<dyn Any>> = HashMap::new();
+        custom_options.insert("first_frame_field".to_owned(), Box::new("header"));
+        custom_options.insert("first_frame".to_owned(), Box::new("version a b"));
+
+        test_event(
+            None,
+            None,
+            None,
+            None,
+            "\n  \nversion a b\n1 2 3\n4 5 6".as_bytes().to_vec(),
+            vec!["1 2 3".to_owned(), "4 5 6".to_owned()],
+            Delivered,
+            log_namespace,
+            DeserializerConfig::Bytes,
+            Some(custom_options),
+        )
+        .await;
+    }
+
     // TODO: re-enable this after figuring out why it is so flakey in CI
     //       https://github.com/vectordotdev/vector/issues/17456
     #[ignore]
@@ -1022,6 +1064,19 @@ mod integration_tests {
                 config.sqs.as_mut().unwrap().delete_failed_message = false;
             }
 
+            let custom_option = |name: &str| {
+                custom_options
+                    .as_ref()
+                    .and_then(|opts| opts.get(name))
+                    .and_then(|val| val.downcast_ref::<&str>())
+                    .copied()
+            };
+            let first_frame_field = custom_option("first_frame_field");
+            let first_frame = custom_option("first_frame");
+            if let Some(field) = first_frame_field {
+                config.first_frame_field = OptionalValuePath::new(field);
+            }
+
             s3.put_object()
                 .bucket(bucket.clone())
                 .key(key.clone())
@@ -1117,6 +1172,9 @@ mod integration_tests {
                 assert_eq!(namespace.get_source_metadata(AwsS3Config::NAME, log, path!("bucket"), path!("bucket")).unwrap(), &bucket.clone().into());
                 assert_eq!(namespace.get_source_metadata(AwsS3Config::NAME, log, path!("object"), path!("object")).unwrap(), &key.clone().into());
                 assert_eq!(namespace.get_source_metadata(AwsS3Config::NAME, log, path!("region"), path!("region")).unwrap(), &"us-east-1".into());
+                if let Some(field) = first_frame_field {
+                    assert_eq!(namespace.get_source_metadata(AwsS3Config::NAME, log, path!(field), path!("first_frame")).unwrap(), &first_frame.unwrap().into());
+                }
             }
 
             // Unfortunately we need a fairly large sleep here to ensure that the source has actually managed to delete the SQS message.
