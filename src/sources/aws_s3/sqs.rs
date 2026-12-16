@@ -471,31 +471,32 @@ impl IngestorProcess {
         let shutdown = self.shutdown.clone().fuse();
         pin!(shutdown);
 
-        loop {
-            select! {
-                _ = &mut shutdown => break,
-                result = self.run_once() => {
-                    match result {
-                        Ok(()) => {
-                            // Reset backoff on successful receive
-                            self.backoff.reset();
-                        }
-                        Err(_) => {
-                            let delay = self.backoff.next().expect("backoff never ends");
-                            trace!(
-                                delay_ms = delay.as_millis(),
-                                "`run_once` failed, will retry after delay.",
-                            );
-                            tokio::time::sleep(delay).await;
-                        }
-                    }
-                },
+        // `run_once` watches the shutdown itself, so that it can finish the receive it holds.
+        while (&mut shutdown).now_or_never().is_none() {
+            match self.run_once().await {
+                Ok(()) => {
+                    // Reset backoff on successful receive
+                    self.backoff.reset();
+                }
+                Err(_) => {
+                    let delay = self.backoff.next().expect("backoff never ends");
+                    trace!(
+                        delay_ms = delay.as_millis(),
+                        "`run_once` failed, will retry after delay.",
+                    );
+                    tokio::time::sleep(delay).await;
+                }
             }
         }
     }
 
     async fn run_once(&mut self) -> Result<(), ()> {
-        let messages = match self.receive_messages().await {
+        let mut shutdown = self.shutdown.clone();
+        let received = select! {
+            _ = &mut shutdown => return Ok(()),
+            received = self.receive_messages() => received,
+        };
+        let messages = match received {
             Ok(messages) => {
                 emit!(SqsMessageReceiveSucceeded {
                     count: messages.len(),
@@ -518,7 +519,9 @@ impl IngestorProcess {
 
         let mut delete_entries = Vec::new();
         let mut deferred_entries = Vec::new();
-        for message in messages {
+        let mut unfinished = Vec::new();
+        let mut messages = messages.into_iter();
+        for message in messages.by_ref() {
             let receipt_handle = match message.receipt_handle {
                 None => {
                     // I don't think this will ever actually happen, but is just an artifact of the
@@ -534,7 +537,17 @@ impl IngestorProcess {
                 .message_id
                 .clone()
                 .unwrap_or_else(|| "<unknown>".to_owned());
-            match self.handle_sqs_message(message.clone()).await {
+            // The message wins a tie, so that a message already delivered is deleted.
+            let result = select! {
+                biased;
+                result = self.handle_sqs_message(message.clone()) => result,
+                _ = &mut shutdown => {
+                    unfinished.push(receipt_handle);
+                    unfinished.extend(messages.filter_map(|message| message.receipt_handle));
+                    break;
+                }
+            };
+            match result {
                 Ok(()) => {
                     emit!(SqsMessageProcessingSucceeded {
                         message_id: &message_id
@@ -627,8 +640,12 @@ impl IngestorProcess {
             }
         }
 
-        // Stop before the delete, so that an extension does not race with it.
+        // Stop before the delete and the release, so that an extension does not race with them.
         drop(visibility_extender);
+
+        if !unfinished.is_empty() {
+            self.release_messages(&unfinished).await;
+        }
 
         // Should consider removing failed deferrals from the delete_entries
         if !deferred_entries.is_empty() {
@@ -1121,6 +1138,33 @@ impl IngestorProcess {
             .send()
             .map_ok(|res| res.messages.unwrap_or_default())
             .await
+    }
+
+    /// Makes the messages that a shutdown left unfinished visible again at once.
+    async fn release_messages(&self, receipt_handles: &[String]) {
+        let entries = receipt_handles
+            .iter()
+            .enumerate()
+            .map(|(index, receipt_handle)| {
+                ChangeMessageVisibilityBatchRequestEntry::builder()
+                    .id(index.to_string())
+                    .receipt_handle(receipt_handle)
+                    .visibility_timeout(0)
+                    .build()
+                    .expect("all required builder params specified")
+            })
+            .collect();
+        if let Err(error) = self
+            .state
+            .sqs_client
+            .change_message_visibility_batch()
+            .queue_url(self.state.queue_url.clone())
+            .set_entries(Some(entries))
+            .send()
+            .await
+        {
+            warn!(message = "Failed to release unfinished SQS messages.", %error);
+        }
     }
 
     async fn delete_messages(

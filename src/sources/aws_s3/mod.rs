@@ -935,6 +935,69 @@ mod integration_tests {
         assert_eq!(count_messages(&sqs, &queue, 0).await, 0);
     }
 
+    // Sends three messages of one object each. The first message is acknowledged, the source
+    // stops while the second waits for its acknowledgement, and the third has not started.
+    #[tokio::test]
+    async fn s3_shutdown_deletes_acknowledged_and_releases_unfinished_messages() {
+        trace_init();
+
+        let s3 = s3_client().await;
+        let sqs = sqs_client().await;
+        let queue = create_queue(&sqs).await;
+        let bucket = create_bucket(&s3).await;
+
+        for index in 0..3 {
+            let key = format!("data/part-{index:05}.txt");
+            s3.put_object()
+                .bucket(bucket.clone())
+                .key(&key)
+                .body(ByteStream::from(format!("line {index}").into_bytes()))
+                .send()
+                .await
+                .expect("Could not put object");
+            let body = serde_json::json!({
+                "Records": [{
+                    "eventVersion": "2.1",
+                    "eventSource": "aws:s3",
+                    "awsRegion": "us-east-1",
+                    "eventTime": "2022-03-24T19:43:00.548Z",
+                    "eventName": "ObjectCreated:Put",
+                    "s3": { "bucket": { "name": bucket }, "object": { "key": key } },
+                }]
+            });
+            sqs.send_message()
+                .queue_url(queue.clone())
+                .message_body(body.to_string())
+                .send()
+                .await
+                .unwrap();
+        }
+
+        let mut config = config(&queue, None, false, DeserializerConfig::Bytes);
+        let sqs_config = config.sqs.as_mut().unwrap();
+        sqs_config.client_concurrency = std::num::NonZeroUsize::new(1);
+        // Long enough that a message hidden by the receive stays hidden for the whole test.
+        sqs_config.visibility_timeout_secs = 300;
+
+        let (tx, mut rx) = SourceSender::new_test();
+        let (cx, shutdown) =
+            SourceContext::new_shutdown(&crate::config::ComponentKey::from("aws_s3"), tx);
+        let source = tokio::spawn(config.build(cx).await.unwrap());
+
+        // Dropping the events of the first message acknowledges them.
+        drop(rx.next().await.expect("first event"));
+        let second = rx.next().await.expect("second event");
+
+        shutdown
+            .shutdown_all(Some(tokio::time::Instant::now() + Duration::from_secs(10)))
+            .await;
+        source.await.unwrap().unwrap();
+
+        // The first message is deleted, and the other two are visible again at once.
+        assert_eq!(queue_message_counts(&sqs, &queue).await, (2, 0));
+        drop(second);
+    }
+
     // Puts 4 objects, sends one message that lists all of them, and reads it with
     // `object_concurrency_per_message = 4`.
     async fn test_multi_object_message(
@@ -1215,6 +1278,29 @@ mod integration_tests {
     }
 
     /// count the number of messages in a SQS queue
+    /// Returns the visible and the hidden messages of the queue.
+    async fn queue_message_counts(client: &SqsClient, queue: &str) -> (usize, usize) {
+        let attributes = client
+            .get_queue_attributes()
+            .queue_url(queue)
+            .attribute_names(QueueAttributeName::ApproximateNumberOfMessages)
+            .attribute_names(QueueAttributeName::ApproximateNumberOfMessagesNotVisible)
+            .send()
+            .await
+            .unwrap()
+            .attributes
+            .unwrap_or_default();
+        let count = |name| {
+            attributes
+                .get(&name)
+                .map_or(0, |value| value.parse().unwrap())
+        };
+        (
+            count(QueueAttributeName::ApproximateNumberOfMessages),
+            count(QueueAttributeName::ApproximateNumberOfMessagesNotVisible),
+        )
+    }
+
     async fn count_messages(client: &SqsClient, queue: &str, wait_time_seconds: i32) -> usize {
         let sqs_result = client
             .receive_message()
