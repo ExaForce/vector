@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, channel},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use crate::{
@@ -62,6 +62,31 @@ impl Watcher {
         }
         Ok(())
     }
+}
+
+/// The modification time and size of each file under the given paths.
+///
+/// Compare two snapshots to find a change that no watcher saw, such as a write
+/// between the config load and the start of the watcher.
+pub fn snapshot_paths<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
+    let mut snapshot = Vec::new();
+    let mut pending: Vec<PathBuf> = paths.into_iter().cloned().collect();
+    while let Some(path) = pending.pop() {
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                pending.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        } else {
+            snapshot.push((path, metadata.modified().ok(), metadata.len()));
+        }
+    }
+    snapshot.sort();
+    snapshot
 }
 
 /// Sends a ReloadFromDisk or ReloadEnrichmentTables on config_path changes.
@@ -242,6 +267,29 @@ mod tests {
         signal::SignalRx,
         test_util::{temp_dir, temp_file, trace_init},
     };
+
+    #[test]
+    fn snapshot_paths_sees_a_write() {
+        let dir = temp_dir().to_path_buf();
+        std::fs::create_dir(&dir).unwrap();
+        let file_path = dir.join("vector.yaml");
+        let mut file = File::create(&file_path).unwrap();
+        file.write_all(b"sources: {}").unwrap();
+        file.sync_all().unwrap();
+
+        for paths in [vec![file_path.clone()], vec![dir.clone()]] {
+            let before = snapshot_paths(&paths);
+            assert_eq!(before, snapshot_paths(&paths));
+
+            file.write_all(b"\nsinks: {}").unwrap();
+            file.sync_all().unwrap();
+            assert_ne!(before, snapshot_paths(&paths));
+        }
+
+        let before = snapshot_paths(&[dir.clone()]);
+        File::create(dir.join("extra.yaml")).unwrap();
+        assert_ne!(before, snapshot_paths(&[dir]));
+    }
 
     async fn test_signal(
         file: &mut File,
