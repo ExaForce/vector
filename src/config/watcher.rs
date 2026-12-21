@@ -64,13 +64,16 @@ impl Watcher {
     }
 }
 
+/// The path, modification time and size of one file.
+pub type PathSnapshot = (PathBuf, Option<SystemTime>, u64);
+
 /// The modification time and size of each file under the given paths.
 ///
 /// Compare two snapshots to find a change that no watcher saw, such as a write
 /// between the config load and the start of the watcher.
 pub fn snapshot_paths<'a>(
     paths: impl IntoIterator<Item = &'a PathBuf>,
-) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
+) -> Vec<PathSnapshot> {
     let mut snapshot = Vec::new();
     let mut pending: Vec<PathBuf> = paths.into_iter().cloned().collect();
     while let Some(path) = pending.pop() {
@@ -87,6 +90,29 @@ pub fn snapshot_paths<'a>(
     }
     snapshot.sort();
     snapshot
+}
+
+/// Sends a ReloadFromDisk if the files under the given paths differ from the
+/// snapshot. Returns true if it sent the signal.
+pub fn reload_if_changed<'a>(
+    before: &[PathSnapshot],
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    signal_tx: &crate::signal::SignalTx,
+) -> bool {
+    if before == snapshot_paths(paths).as_slice() {
+        return false;
+    }
+    info!("Configuration files changed during the load. Reloading.");
+    signal_tx
+        .send(crate::signal::SignalTo::ReloadFromDisk)
+        .map_err(|error| {
+            error!(
+                message = "Unable to reload configuration file. Restart Vector to reload it.",
+                cause = %error,
+                internal_log_rate_limit = false,
+            )
+        })
+        .is_ok()
 }
 
 /// Sends a ReloadFromDisk or ReloadEnrichmentTables on config_path changes.
@@ -289,6 +315,31 @@ mod tests {
         let before = snapshot_paths(&[dir.clone()]);
         File::create(dir.join("extra.yaml")).unwrap();
         assert_ne!(before, snapshot_paths(&[dir]));
+    }
+
+    #[test]
+    fn reload_if_changed_signals_only_after_a_write() {
+        let dir = temp_dir().to_path_buf();
+        std::fs::create_dir(&dir).unwrap();
+        let paths = vec![dir.join("vector.yaml")];
+        let mut file = File::create(&paths[0]).unwrap();
+        file.write_all(b"sources: {}").unwrap();
+        file.sync_all().unwrap();
+
+        let (signal_tx, mut signal_rx) = broadcast::channel(128);
+        let before = snapshot_paths(&paths);
+
+        assert!(!reload_if_changed(&before, &paths, &signal_tx));
+        assert!(signal_rx.try_recv().is_err());
+
+        file.write_all(b"\nsinks: {}").unwrap();
+        file.sync_all().unwrap();
+
+        assert!(reload_if_changed(&before, &paths, &signal_tx));
+        assert_eq!(
+            signal_rx.try_recv().unwrap(),
+            crate::signal::SignalTo::ReloadFromDisk
+        );
     }
 
     async fn test_signal(

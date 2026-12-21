@@ -632,19 +632,12 @@ pub async fn load_configs(
             exitcode::CONFIG
         })?;
 
-        let paths_after_load = config::watcher::snapshot_paths(watched_paths.iter().copied());
-        if paths_before_load.is_some_and(|before| before != paths_after_load) {
-            info!("Configuration files changed during the load. Reloading.");
-            _ = signal_handler
-                .clone_tx()
-                .send(SignalTo::ReloadFromDisk)
-                .map_err(|error| {
-                    error!(
-                        message = "Unable to reload configuration file. Restart Vector to reload it.",
-                        cause = %error,
-                        internal_log_rate_limit = false,
-                    )
-                });
+        if let Some(before) = paths_before_load {
+            config::watcher::reload_if_changed(
+                &before,
+                watched_paths.iter().copied(),
+                &signal_handler.clone_tx(),
+            );
         }
     }
 
