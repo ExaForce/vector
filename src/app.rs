@@ -563,6 +563,11 @@ pub async fn load_configs(
         paths = ?watched_paths
     );
 
+    // The watcher starts after the load, so it does not see a write during the load.
+    let paths_before_load = watcher_conf
+        .as_ref()
+        .map(|_| config::watcher::snapshot_paths(watched_paths.iter().copied()));
+
     let mut config = config::load_from_paths_with_provider_and_secrets(
         &config_paths,
         signal_handler,
@@ -618,7 +623,7 @@ pub async fn load_configs(
         config::watcher::spawn_thread(
             watcher_conf,
             signal_handler.clone_tx(),
-            watched_paths,
+            watched_paths.clone(),
             watched_component_paths,
             None,
         )
@@ -626,6 +631,14 @@ pub async fn load_configs(
             error!(message = "Unable to start config watcher.", %error);
             exitcode::CONFIG
         })?;
+
+        if let Some(before) = paths_before_load {
+            config::watcher::reload_if_changed(
+                &before,
+                watched_paths.iter().copied(),
+                &signal_handler.clone_tx(),
+            );
+        }
     }
 
     config::init_log_schema(config.global.log_schema.clone(), true);
