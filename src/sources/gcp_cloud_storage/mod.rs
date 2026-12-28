@@ -10,7 +10,7 @@ use vector_lib::{
     },
     config::{LegacyKey, LogNamespace},
     configurable::configurable_component,
-    lookup::owned_value_path,
+    lookup::{lookup_v2::OptionalValuePath, owned_value_path},
 };
 use vrl::value::Kind;
 
@@ -95,6 +95,15 @@ pub struct GcsSourceConfig {
     #[configurable(derived)]
     multiline: Option<MultilineConfig>,
 
+    /// The field that receives the first non-blank frame of each object.
+    ///
+    /// When set, the source does not emit that frame as an event. It adds the frame to every
+    /// later event of the same object under this field, for example the header row of a CSV
+    /// object.
+    #[configurable(metadata(docs::examples = "header"))]
+    #[serde(default)]
+    first_frame_field: OptionalValuePath,
+
     #[configurable(derived)]
     #[serde(default, deserialize_with = "bool_or_struct")]
     acknowledgements: SourceAcknowledgementsConfig,
@@ -174,6 +183,7 @@ impl SourceConfig for GcsSourceConfig {
             self.compression,
             multiline_config,
             decoder,
+            self.first_frame_field.path.clone(),
         )?;
 
         Ok(Box::pin(
