@@ -12,6 +12,8 @@ use wiremock::{
     matchers::{method, path, path_regex},
 };
 
+use vector_lib::lookup::lookup_v2::OptionalValuePath;
+
 use super::{Compression, GcsSourceConfig, gcs_object_decoder};
 use crate::{
     SourceSender,
@@ -493,14 +495,23 @@ async fn notification_handled(server: &MockServer) -> bool {
 
 struct SourceRun {
     messages: Vec<Vec<u8>>,
+    first_frames: Vec<Option<Vec<u8>>>,
     acknowledged: bool,
     accept_encodings: Vec<String>,
 }
 
-async fn run_source(object: StoredObject, framing: &str) -> SourceRun {
+async fn run_source(
+    object: StoredObject,
+    framing: &str,
+    first_frame_field: Option<&str>,
+) -> SourceRun {
     let server = mock_gcp(object).await;
     let (tx, rx) = SourceSender::new_test();
-    let source = source_config(&server.uri(), framing)
+    let mut config = source_config(&server.uri(), framing);
+    if let Some(field) = first_frame_field {
+        config.first_frame_field = OptionalValuePath::new(field);
+    }
+    let source = config
         .build(SourceContext::new_test(tx, None))
         .await
         .unwrap();
@@ -515,16 +526,20 @@ async fn run_source(object: StoredObject, framing: &str) -> SourceRun {
 
     // Ingestor::run spawns its workers, so the channel stays open after the abort.
     let events: Vec<Event> = collect_ready(rx).await;
+    let field_bytes = |event: &Event, field: &str| {
+        event
+            .as_log()
+            .get(field)
+            .and_then(|value| value.as_bytes())
+            .map(|bytes| bytes.to_vec())
+    };
     let messages = events
         .iter()
-        .map(|event| {
-            event
-                .as_log()
-                .get("message")
-                .and_then(|value| value.as_bytes())
-                .map(|bytes| bytes.to_vec())
-                .unwrap_or_default()
-        })
+        .map(|event| field_bytes(event, "message").unwrap_or_default())
+        .collect();
+    let first_frames = events
+        .iter()
+        .map(|event| first_frame_field.and_then(|field| field_bytes(event, field)))
         .collect();
     let accept_encodings = server
         .received_requests()
@@ -543,6 +558,7 @@ async fn run_source(object: StoredObject, framing: &str) -> SourceRun {
         .collect();
     SourceRun {
         messages,
+        first_frames,
         acknowledged: acknowledged(&server).await,
         accept_encodings,
     }
@@ -551,9 +567,37 @@ async fn run_source(object: StoredObject, framing: &str) -> SourceRun {
 #[tokio::test]
 async fn source_ingests_logpush_object_and_acks() {
     let object = logpush_object();
-    let run = run_source(object.clone(), "bytes").await;
+    let run = run_source(object.clone(), "bytes", None).await;
     assert_eq!(run.accept_encodings, vec!["gzip".to_owned()]);
     assert_eq!(run.messages, vec![object.payload]);
+    assert!(run.acknowledged);
+}
+
+fn gzip_csv_object(payload: &[u8]) -> StoredObject {
+    StoredObject {
+        key: "logs/20240101/flow.csv.gz".to_owned(),
+        payload: payload.to_vec(),
+        stored: Stored::Gzip { members: 1 },
+        content_encoding: None,
+        content_type: Some("text/csv"),
+        no_transform: false,
+    }
+}
+
+#[tokio::test]
+async fn first_frame_is_added_to_each_later_event() {
+    let object = gzip_csv_object(b"\n  \nversion,a,b\n1,2,3\n4,5,6\n");
+    let run = run_source(object, "newline_delimited", Some("header")).await;
+    assert_eq!(run.messages, vec![b"1,2,3".to_vec(), b"4,5,6".to_vec()]);
+    assert_eq!(run.first_frames, vec![Some(b"version,a,b".to_vec()); 2]);
+    assert!(run.acknowledged);
+}
+
+#[tokio::test]
+async fn object_with_only_a_first_frame_is_acked_without_events() {
+    let object = gzip_csv_object(b"version,a,b\n");
+    let run = run_source(object, "newline_delimited", Some("header")).await;
+    assert_eq!(run.messages, Vec::<Vec<u8>>::new());
     assert!(run.acknowledged);
 }
 
@@ -566,7 +610,7 @@ proptest! {
         framing in prop::sample::select(vec!["bytes", "newline_delimited"]),
     ) {
         block_on(async {
-            let run = run_source(object.clone(), framing).await;
+            let run = run_source(object.clone(), framing, None).await;
             prop_assert!(
                 run.accept_encodings.iter().all(|value| value.contains("gzip")),
                 "download sent Accept-Encoding {:?}",
